@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FITS Viewer</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  @font-face {
+    font-family: 'Mono';
+    src: local('JetBrains Mono'), local('SF Mono'), local('Fira Code'), local('Consolas'), local('monospace');
+  }
+  :root {
+    --bg: #0a0e14; --bg2: #0c1018; --bg3: #0d1119; --bg4: #080c12;
+    --border: #1a2030; --border2: #1e2a3a; --border3: #111822;
+    --text: #c8d0da; --text2: #aabbcc; --text3: #8899aa; --text4: #667788;
+    --text5: #556677; --text6: #445566; --text7: #334455;
+    --accent: #78b4ff;
+  }
+  body {
+    font-family: 'JetBrains Mono', 'SF Mono', 'Fira Code', 'Consolas', monospace;
+    font-size: 17px; background: var(--bg); color: var(--text);
+    overflow: hidden; height: 100vh; user-select: none;
+  }
+  #app { display: flex; flex-direction: column; height: 100vh; }
+
+  /* Top bar */
+  .topbar {
+    height: 42px; min-height: 42px; display: flex; align-items: center;
+    border-bottom: 1px solid var(--border); padding: 0 16px; gap: 12; background: var(--bg3);
+  }
+  .topbar .logo { font-size: 18px; font-weight: 700; color: var(--accent); letter-spacing: 2px; }
+  .topbar .logo-sub { font-size: 15px; color: var(--text6); font-weight: 400; }
+  .topbar .file-name { font-size: 15px; color: var(--text5); max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .topbar .file-info { font-size: 15px; color: var(--text6); }
+  .topbar .spacer { flex: 1; }
+  .btn {
+    background: #151c28; border: 1px solid var(--border2); border-radius: 4px;
+    color: var(--text3); padding: 4px 12px; cursor: pointer; font-size: 15px; font-family: inherit;
+  }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+
+  /* Main area */
+  .main { display: flex; flex: 1; overflow: hidden; }
+
+  /* Sidebar */
+  .sidebar {
+    width: 320px; min-width: 320px; border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; background: var(--bg2); overflow: hidden;
+  }
+  .sidebar.hidden { display: none; }
+  .tabs { display: flex; border-bottom: 1px solid var(--border); }
+  .tab-btn {
+    flex: 1; padding: 10px 0; background: transparent; border: none;
+    color: var(--text5); cursor: pointer; font-size: 16px; font-weight: 600;
+    letter-spacing: 1px; font-family: inherit; text-transform: uppercase;
+    border-bottom: 2px solid transparent;
+  }
+  .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .tab-btn:hover { color: var(--text3); }
+  .panel { padding: 14px; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; flex: 1; }
+  .section-label {
+    font-size: 15px; color: var(--text5); margin-bottom: 8px;
+    letter-spacing: 1px; text-transform: uppercase;
+  }
+  .btn-group { display: flex; flex-wrap: wrap; gap: 5px; }
+  .chip {
+    padding: 4px 10px; border-radius: 3px; border: 1px solid var(--border2);
+    background: transparent; color: var(--text4); cursor: pointer;
+    font-size: 15px; font-family: inherit; text-transform: capitalize;
+  }
+  .chip.active { border-color: var(--accent); background: rgba(120,180,255,0.1); color: var(--accent); }
+  .chip:hover { border-color: var(--text4); }
+  .slider-row { margin-top: 4px; }
+  .slider-row label { display: flex; justify-content: space-between; font-size: 15px; color: var(--text5); margin-bottom: 2px; }
+  input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .btn-full {
+    width: 100%; padding: 6px 0; border-radius: 3px; border: 1px solid var(--border2);
+    background: transparent; color: var(--text3); cursor: pointer; font-size: 15px; font-family: inherit;
+  }
+  .btn-full:hover { border-color: var(--accent); color: var(--accent); }
+  .view-btns { display: flex; gap: 4px; margin-top: 6px; }
+  .view-btns button { flex: 1; }
+  .pixel-info { font-size: 16px; color: var(--text2); line-height: 1.6; }
+  .pixel-empty { font-size: 15px; color: var(--text7); }
+
+  /* Header tab */
+  .header-panel { display: flex; flex-direction: column; flex: 1; overflow: hidden; }
+  .header-filter {
+    width: 100%; padding: 5px 8px; border-radius: 3px; border: 1px solid var(--border2);
+    background: var(--bg); color: var(--text2); font-size: 16px; font-family: inherit; outline: none;
+  }
+  .header-filter:focus { border-color: var(--accent); }
+  .header-table-wrap { flex: 1; overflow-y: auto; padding: 0 12px 12px; }
+  .header-table { width: 100%; border-collapse: collapse; font-size: 15px; }
+  .header-table th {
+    padding: 4px 6px; border-bottom: 1px solid var(--border); font-weight: 600;
+    color: var(--text5); text-align: left; position: sticky; top: 0; background: var(--bg2);
+  }
+  .header-table td { padding: 3px 6px; border-bottom: 1px solid var(--border3); }
+  .header-table .hkey { color: var(--accent); white-space: nowrap; }
+  .header-table .hval { color: var(--text2); word-break: break-all; }
+  .header-table .hcomment { color: var(--text6); margin-left: 6px; }
+
+  /* Canvas area */
+  .canvas-area {
+    flex: 1; overflow: hidden; position: relative; background: var(--bg4);
+  }
+  .canvas-area canvas { position: absolute; }
+  .drop-zone {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    height: 100%; cursor: pointer; gap: 16px; padding: 40px; text-align: center;
+  }
+  .drop-zone .icon { font-size: 56px; opacity: 0.15; letter-spacing: 4px; }
+  .drop-zone .msg { font-size: 15px; color: var(--text3); font-weight: 500; letter-spacing: 1px; }
+  .drop-zone .sub { font-size: 16px; color: var(--text5); margin-top: 4px; }
+  .loading-overlay {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    z-index: 10; background: rgba(8,12,18,0.85);
+  }
+  .loading-text { color: var(--accent); font-size: 17px; letter-spacing: 2px; }
+  .error-toast {
+    position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: rgba(200,60,60,0.15); border: 1px solid rgba(200,60,60,0.3);
+    border-radius: 4px; padding: 6px 14px; font-size: 15px; color: #ff6666;
+  }
+  .drag-over { outline: 2px dashed var(--accent); outline-offset: -4px; }
+
+  /* Status bar */
+  .statusbar {
+    height: 24px; min-height: 24px; display: flex; align-items: center;
+    border-top: 1px solid var(--border); padding: 0 12px; gap: 16;
+    background: var(--bg3); font-size: 15px; color: var(--text6);
+  }
+  .statusbar .spacer { flex: 1; }
+
+  /* Histogram canvas */
+  #histCanvas {
+    width: 100%; height: 56px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border);
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <!-- Top bar -->
+  <div class="topbar">
+    <span class="logo">FITS</span>
+    <span class="logo-sub">VIEWER</span>
+    <div class="spacer"></div>
+    <span class="file-name" id="fileName"></span>
+    <span class="file-info" id="fileInfo"></span>
+    <button class="btn" id="openBtn">Open</button>
+    <input type="file" id="fileInput" accept=".fits,.fit,.fts" style="display:none">
+  </div>
+
+  <div class="main">
+    <!-- Sidebar -->
+    <div class="sidebar hidden" id="sidebar">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="image">Image</button>
+        <button class="tab-btn" data-tab="header">Header</button>
+      </div>
+
+      <!-- Image panel -->
+      <div class="panel" id="imagePanel">
+        <div>
+          <div class="section-label">Stretch</div>
+          <div class="btn-group" id="stretchBtns"></div>
+        </div>
+        <div>
+          <div class="section-label">Color Map</div>
+          <div class="btn-group" id="cmapBtns"></div>
+        </div>
+        <div>
+          <div class="section-label">Levels</div>
+          <canvas id="histCanvas"></canvas>
+          <div class="slider-row">
+            <label><span id="vminLabel">Min: 0</span></label>
+            <input type="range" id="vminSlider" min="0" max="1" step="0.001" value="0">
+          </div>
+          <div class="slider-row">
+            <label><span id="vmaxLabel">Max: 1</span></label>
+            <input type="range" id="vmaxSlider" min="0" max="1" step="0.001" value="1">
+          </div>
+          <button class="btn-full" id="autoStretchBtn" style="margin-top:6px">Auto Stretch (99%)</button>
+        </div>
+        <div>
+          <div class="section-label">View</div>
+          <div id="zoomLabel" style="font-size:15px;color:var(--text4)">Zoom: 1.00×</div>
+          <div class="view-btns">
+            <button class="btn-full" id="fitBtn">Fit</button>
+            <button class="btn-full" id="oneToOneBtn">1:1</button>
+            <button class="btn-full" id="zoomInBtn">+</button>
+            <button class="btn-full" id="zoomOutBtn">−</button>
+          </div>
+        </div>
+        <div>
+          <div class="section-label">Pixel</div>
+          <div id="pixelInfo" class="pixel-empty">Hover over image</div>
+        </div>
+      </div>
+
+      <!-- Header panel -->
+      <div class="header-panel" id="headerPanel" style="display:none">
+        <div style="padding:8px 12px">
+          <input type="text" class="header-filter" id="headerFilter" placeholder="Filter headers...">
+        </div>
+        <div class="header-table-wrap">
+          <table class="header-table">
+            <thead><tr><th>Key</th><th>Value</th></tr></thead>
+            <tbody id="headerBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Canvas area -->
+    <div class="canvas-area" id="canvasArea">
+      <div class="drop-zone" id="dropZone">
+        <div class="icon">✦</div>
+        <div class="msg">Drop a FITS file here or click to browse</div>
+        <div class="sub">Supports BITPIX 8, 16, 32, −32, −64</div>
+      </div>
+      <canvas id="mainCanvas" style="display:none"></canvas>
+      <div class="loading-overlay" id="loadingOverlay" style="display:none">
+        <div class="loading-text">LOADING...</div>
+      </div>
+      <div class="error-toast" id="errorToast" style="display:none"></div>
+    </div>
+  </div>
+
+  <!-- Status bar -->
+  <div class="statusbar">
+    <span id="statusRange"></span>
+    <span id="statusStretch"></span>
+    <span id="statusCmap"></span>
+    <div class="spacer"></div>
+    <span id="statusCursor"></span>
+  </div>
+</div>
+
+<script>
+// ── FITS Parser ──────────────────────────────────────────────
+function parseFITS(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const headers = [];
+  let offset = 0;
+  let headerDone = false;
+
+  while (!headerDone && offset < bytes.length) {
+    for (let i = 0; i < 36; i++) {
+      const record = String.fromCharCode(...bytes.slice(offset + i * 80, offset + (i + 1) * 80));
+      const key = record.substring(0, 8).trim();
+      if (key === 'END') { headerDone = true; break; }
+      if (record[8] === '=' && record[9] === ' ') {
+        let valStr = record.substring(10, 80);
+        const slashIdx = valStr.indexOf('/');
+        let comment = '';
+        if (valStr.trim().startsWith("'")) {
+          const cq = valStr.indexOf("'", valStr.indexOf("'") + 1);
+          if (cq > 0 && slashIdx > cq) { comment = valStr.substring(slashIdx + 1).trim(); valStr = valStr.substring(0, slashIdx); }
+        } else if (slashIdx >= 0) { comment = valStr.substring(slashIdx + 1).trim(); valStr = valStr.substring(0, slashIdx); }
+        valStr = valStr.trim();
+        let value;
+        if (valStr.startsWith("'")) value = valStr.replace(/^'|'$/g, '').trim();
+        else if (valStr === 'T') value = true;
+        else if (valStr === 'F') value = false;
+        else if (valStr !== '') { value = Number(valStr); if (isNaN(value)) value = valStr; }
+        else value = '';
+        headers.push({ key, value, comment });
+      } else if (key === 'COMMENT' || key === 'HISTORY') {
+        headers.push({ key, value: record.substring(8).trim(), comment: '' });
+      }
+    }
+    offset += 2880;
+  }
+
+  const getH = k => headers.find(h => h.key === k)?.value;
+  const bitpix = getH('BITPIX'), naxis = getH('NAXIS');
+  const naxis1 = getH('NAXIS1'), naxis2 = getH('NAXIS2') || 1;
+  const bzero = getH('BZERO') || 0, bscale = getH('BSCALE') || 1;
+
+  if (!naxis1 || naxis < 2) return { headers, error: 'No 2D image data found' };
+
+  const width = naxis1, height = naxis2;
+  const dv = new DataView(buffer, offset);
+  const pixels = new Float64Array(width * height);
+  const bpp = { 8: 1, 16: 2, 32: 4, '-32': 4, '-64': 8 }[bitpix];
+  if (!bpp) return { headers, error: `Unsupported BITPIX: ${bitpix}` };
+
+  for (let i = 0; i < width * height; i++) {
+    const bo = i * bpp;
+    if (bo + bpp > dv.byteLength) break;
+    let raw;
+    switch (bitpix) {
+      case 8: raw = dv.getUint8(bo); break;
+      case 16: raw = dv.getInt16(bo, false); break;
+      case 32: raw = dv.getInt32(bo, false); break;
+      case -32: raw = dv.getFloat32(bo, false); break;
+      case -64: raw = dv.getFloat64(bo, false); break;
+    }
+    pixels[i] = bzero + bscale * raw;
+  }
+  return { headers, imageData: pixels, width, height, bitpix, bzero, bscale };
+}
+
+// ── Stretch & Color Maps ─────────────────────────────────────
+const stretches = {
+  linear: v => v,
+  log: v => Math.log1p(v * 1000) / Math.log1p(1000),
+  sqrt: v => Math.sqrt(v),
+  asinh: v => Math.asinh(v * 10) / Math.asinh(10),
+  squared: v => v * v,
+  power: v => v * v * v,
+};
+
+function lerp3(a, b, t) { return [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, a[2]+(b[2]-a[2])*t]; }
+function grad(stops, t) {
+  t = Math.max(0, Math.min(1, t));
+  for (let i = 0; i < stops.length - 1; i++)
+    if (t <= stops[i+1][0]) return lerp3(stops[i][1], stops[i+1][1], (t - stops[i][0]) / (stops[i+1][0] - stops[i][0]));
+  return stops[stops.length-1][1];
+}
+const cmaps = {
+  grayscale: t => [t*255, t*255, t*255],
+  inverted: t => [(1-t)*255, (1-t)*255, (1-t)*255],
+  heat: t => grad([[0,[0,0,0]],[.33,[180,0,0]],[.66,[255,200,0]],[1,[255,255,255]]], t),
+  cool: t => grad([[0,[0,0,0]],[.33,[0,0,180]],[.66,[0,200,255]],[1,[255,255,255]]], t),
+  viridis: t => grad([[0,[68,1,84]],[.25,[59,82,139]],[.5,[33,145,140]],[.75,[94,201,98]],[1,[253,231,37]]], t),
+  plasma: t => grad([[0,[13,8,135]],[.25,[126,3,168]],[.5,[204,71,120]],[.75,[248,149,64]],[1,[240,249,33]]], t),
+  inferno: t => grad([[0,[0,0,4]],[.25,[87,16,110]],[.5,[188,55,84]],[.75,[249,142,9]],[1,[252,255,164]]], t),
+};
+
+// ── State ────────────────────────────────────────────────────
+let fits = null, curStretch = 'asinh', curCmap = 'grayscale';
+let vmin = 0, vmax = 1, dataMin = 0, dataMax = 1;
+let zoom = 1, panX = 0, panY = 0;
+let dragging = false, dragStartX = 0, dragStartY = 0, dragPanX = 0, dragPanY = 0;
+let hist = null;
+
+// ── DOM refs ─────────────────────────────────────────────────
+const $ = id => document.getElementById(id);
+const sidebar = $('sidebar'), canvas = $('mainCanvas'), canvasArea = $('canvasArea');
+const dropZone = $('dropZone'), fileInput = $('fileInput');
+
+// ── File loading ─────────────────────────────────────────────
+function loadFile(file) {
+  if (!file) return;
+  $('loadingOverlay').style.display = 'flex';
+  $('errorToast').style.display = 'none';
+  $('fileName').textContent = file.name;
+
+  const reader = new FileReader();
+  reader.onload = e => {
+    try {
+      const result = parseFITS(e.target.result);
+      if (result.error) { showError(result.error); fits = null; }
+      else {
+        fits = result;
+        // Compute histogram
+        let mn = Infinity, mx = -Infinity;
+        for (let i = 0; i < fits.imageData.length; i++) {
+          const v = fits.imageData[i]; if (!isFinite(v)) continue;
+          if (v < mn) mn = v; if (v > mx) mx = v;
+        }
+        dataMin = mn; dataMax = mx;
+        hist = new Uint32Array(256);
+        const range = mx - mn || 1;
+        for (let i = 0; i < fits.imageData.length; i++) {
+          const v = fits.imageData[i]; if (!isFinite(v)) continue;
+          hist[Math.min(255, Math.floor(((v - mn) / range) * 256))]++;
+        }
+        autoStretch();
+        setupSliders();
+        renderHeaders();
+        sidebar.classList.remove('hidden');
+        dropZone.style.display = 'none';
+        canvas.style.display = 'block';
+        $('fileInfo').textContent = `${fits.width} × ${fits.height}  |  BITPIX ${fits.bitpix}`;
+        renderImage();
+        setTimeout(fitToView, 50);
+      }
+    } catch (err) { showError('Parse error: ' + err.message); fits = null; }
+    $('loadingOverlay').style.display = 'none';
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+function showError(msg) {
+  const t = $('errorToast'); t.textContent = msg; t.style.display = 'block';
+  setTimeout(() => t.style.display = 'none', 5000);
+}
+
+function autoStretch() {
+  if (!fits) return;
+  const sorted = Float64Array.from(fits.imageData).filter(v => isFinite(v));
+  sorted.sort();
+  vmin = sorted[Math.floor(sorted.length * 0.005)];
+  vmax = sorted[Math.floor(sorted.length * 0.995)];
+  updateSliderValues();
+}
+
+function setupSliders() {
+  const step = (dataMax - dataMin) / 1000;
+  const s1 = $('vminSlider'), s2 = $('vmaxSlider');
+  s1.min = s2.min = dataMin; s1.max = s2.max = dataMax;
+  s1.step = s2.step = step;
+  updateSliderValues();
+}
+
+function updateSliderValues() {
+  $('vminSlider').value = vmin; $('vmaxSlider').value = vmax;
+  $('vminLabel').textContent = 'Min: ' + vmin.toPrecision(5);
+  $('vmaxLabel').textContent = 'Max: ' + vmax.toPrecision(5);
+}
+
+// ── Render ───────────────────────────────────────────────────
+function renderImage() {
+  if (!fits?.imageData) return;
+  const { width, height, imageData } = fits;
+  canvas.width = width; canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(width, height);
+  const fn = stretches[curStretch], cm = cmaps[curCmap];
+  const range = vmax - vmin || 1;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const si = (height - 1 - y) * width + x;
+      const di = (y * width + x) * 4;
+      let v = Math.max(0, Math.min(1, (imageData[si] - vmin) / range));
+      v = fn(v);
+      const [r, g, b] = cm(v);
+      img.data[di] = r; img.data[di+1] = g; img.data[di+2] = b; img.data[di+3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  updateCanvas();
+  drawHistogram();
+  $('statusRange').textContent = `Data: [${dataMin.toPrecision(4)}, ${dataMax.toPrecision(4)}]`;
+  $('statusStretch').textContent = `Stretch: ${curStretch}`;
+  $('statusCmap').textContent = `Cmap: ${curCmap}`;
+}
+
+function updateCanvas() {
+  if (!fits) return;
+  canvas.style.left = panX + 'px';
+  canvas.style.top = panY + 'px';
+  canvas.style.width = fits.width * zoom + 'px';
+  canvas.style.height = fits.height * zoom + 'px';
+  canvas.style.imageRendering = zoom > 3 ? 'pixelated' : 'auto';
+  $('zoomLabel').textContent = `Zoom: ${zoom.toFixed(2)}×`;
+}
+
+function drawHistogram() {
+  if (!hist) return;
+  const c = $('histCanvas'); c.width = 256; c.height = 48;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, 256, 48);
+  const mx = Math.max(...hist);
+  ctx.fillStyle = 'rgba(120,180,255,0.35)';
+  for (let i = 0; i < 256; i++) {
+    const h = mx > 0 ? (Math.log1p(hist[i]) / Math.log1p(mx)) * 46 : 0;
+    ctx.fillRect(i, 48 - h, 1, h);
+  }
+  const range = dataMax - dataMin || 1;
+  const loX = ((vmin - dataMin) / range) * 256;
+  const hiX = ((vmax - dataMin) / range) * 256;
+  ctx.fillStyle = 'rgba(120,180,255,0.08)';
+  ctx.fillRect(loX, 0, hiX - loX, 48);
+  ctx.strokeStyle = '#78b4ff'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(loX, 0); ctx.lineTo(loX, 48); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(hiX, 0); ctx.lineTo(hiX, 48); ctx.stroke();
+}
+
+function fitToView() {
+  if (!fits) return;
+  const rect = canvasArea.getBoundingClientRect();
+  const sx = rect.width / fits.width, sy = rect.height / fits.height;
+  zoom = Math.min(sx, sy) * 0.95;
+  panX = (rect.width - fits.width * zoom) / 2;
+  panY = (rect.height - fits.height * zoom) / 2;
+  updateCanvas();
+}
+
+function renderHeaders() {
+  if (!fits?.headers) return;
+  const filter = $('headerFilter').value.toLowerCase();
+  const rows = fits.headers.filter(h =>
+    !filter || h.key.toLowerCase().includes(filter) ||
+    String(h.value).toLowerCase().includes(filter) ||
+    h.comment.toLowerCase().includes(filter)
+  );
+  $('headerBody').innerHTML = rows.map(h =>
+    `<tr><td class="hkey">${esc(h.key)}</td><td class="hval">${esc(String(h.value))}${h.comment ? `<span class="hcomment">/ ${esc(h.comment)}</span>` : ''}</td></tr>`
+  ).join('');
+}
+function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+// ── Build UI chips ───────────────────────────────────────────
+function buildChips(containerId, items, active, onClick) {
+  const container = $(containerId);
+  container.innerHTML = '';
+  items.forEach(name => {
+    const btn = document.createElement('button');
+    btn.className = 'chip' + (name === active ? ' active' : '');
+    btn.textContent = name;
+    btn.onclick = () => onClick(name);
+    container.appendChild(btn);
+  });
+}
+
+function setStretch(s) { curStretch = s; buildChips('stretchBtns', Object.keys(stretches), curStretch, setStretch); renderImage(); }
+function setCmap(c) { curCmap = c; buildChips('cmapBtns', Object.keys(cmaps), curCmap, setCmap); renderImage(); }
+
+buildChips('stretchBtns', Object.keys(stretches), curStretch, setStretch);
+buildChips('cmapBtns', Object.keys(cmaps), curCmap, setCmap);
+
+// ── Tab switching ────────────────────────────────────────────
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const tab = btn.dataset.tab;
+    $('imagePanel').style.display = tab === 'image' ? 'flex' : 'none';
+    $('headerPanel').style.display = tab === 'header' ? 'flex' : 'none';
+  };
+});
+
+// ── Events ───────────────────────────────────────────────────
+$('openBtn').onclick = () => fileInput.click();
+fileInput.onchange = e => loadFile(e.target.files?.[0]);
+dropZone.onclick = () => fileInput.click();
+$('autoStretchBtn').onclick = () => { autoStretch(); renderImage(); };
+$('fitBtn').onclick = fitToView;
+$('oneToOneBtn').onclick = () => { zoom = 1; panX = 0; panY = 0; updateCanvas(); };
+$('zoomInBtn').onclick = () => { zoom = Math.min(50, zoom * 2); updateCanvas(); };
+$('zoomOutBtn').onclick = () => { zoom = Math.max(0.1, zoom / 2); updateCanvas(); };
+$('headerFilter').oninput = renderHeaders;
+
+$('vminSlider').oninput = e => { vmin = Number(e.target.value); $('vminLabel').textContent = 'Min: ' + vmin.toPrecision(5); renderImage(); };
+$('vmaxSlider').oninput = e => { vmax = Number(e.target.value); $('vmaxLabel').textContent = 'Max: ' + vmax.toPrecision(5); renderImage(); };
+
+// Drag & drop on canvas area
+canvasArea.ondragover = e => { e.preventDefault(); e.stopPropagation(); canvasArea.classList.add('drag-over'); };
+canvasArea.ondragleave = () => canvasArea.classList.remove('drag-over');
+canvasArea.ondrop = e => { e.preventDefault(); e.stopPropagation(); canvasArea.classList.remove('drag-over'); loadFile(e.dataTransfer?.files?.[0]); };
+
+// Zoom
+canvasArea.onwheel = e => {
+  if (!fits) return;
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+  const rect = canvasArea.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const nz = Math.max(0.1, Math.min(50, zoom * factor));
+  panX = mx - (mx - panX) * (nz / zoom);
+  panY = my - (my - panY) * (nz / zoom);
+  zoom = nz;
+  updateCanvas();
+};
+
+// Pan
+canvasArea.onmousedown = e => {
+  if (!fits || e.button !== 0) return;
+  dragging = true; dragStartX = e.clientX; dragStartY = e.clientY;
+  dragPanX = panX; dragPanY = panY;
+  canvasArea.style.cursor = 'grabbing';
+};
+window.onmousemove = e => {
+  if (dragging) {
+    panX = dragPanX + (e.clientX - dragStartX);
+    panY = dragPanY + (e.clientY - dragStartY);
+    updateCanvas();
+  }
+  // Pixel readout
+  if (fits?.imageData) {
+    const rect = canvasArea.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    const ix = Math.floor((mx - panX) / zoom), iy = Math.floor((my - panY) / zoom);
+    if (ix >= 0 && ix < fits.width && iy >= 0 && iy < fits.height) {
+      const si = (fits.height - 1 - iy) * fits.width + ix;
+      const val = fits.imageData[si];
+      $('pixelInfo').className = 'pixel-info';
+      $('pixelInfo').innerHTML = `X: ${ix} &nbsp; Y: ${fits.height - 1 - iy}<br>Value: ${val.toPrecision(6)}`;
+      $('statusCursor').textContent = `(${ix}, ${fits.height - 1 - iy}) = ${val.toPrecision(6)}`;
+    } else {
+      $('pixelInfo').className = 'pixel-empty';
+      $('pixelInfo').textContent = 'Hover over image';
+      $('statusCursor').textContent = '';
+    }
+  }
+};
+window.onmouseup = () => {
+  dragging = false;
+  canvasArea.style.cursor = fits ? 'crosshair' : 'default';
+};
+
+// Keyboard shortcuts
+window.onkeydown = e => {
+  if (!fits) return;
+  if (e.key === 'f') fitToView();
+  if (e.key === '1') { zoom = 1; panX = 0; panY = 0; updateCanvas(); }
+  if (e.key === '+' || e.key === '=') { zoom = Math.min(50, zoom * 1.5); updateCanvas(); }
+  if (e.key === '-') { zoom = Math.max(0.1, zoom / 1.5); updateCanvas(); }
+};
+
+// Window resize
+window.onresize = () => { if (fits) fitToView(); };
+</script>
+</body>
+</html>
