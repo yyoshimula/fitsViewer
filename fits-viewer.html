@@ -1,3 +1,10 @@
+<!--
+FITS Viewer | Version 1.0.1 (2026-03-01)
+A lightweight FITS image viewer that runs entirely in the browser.
+It consists of a single HTML file with no server or dependencies required.
+Copyright (c) 2026 Yasuhiro Yoshimura & Kiyoaki Okudaira
+Kyushu University Hanada Lab (SSDL)
+-->
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -30,7 +37,15 @@
     border-bottom: 1px solid var(--border); padding: 0 16px; gap: 12; background: var(--bg3);
   }
   .topbar .logo { font-size: 18px; font-weight: 700; color: var(--accent); letter-spacing: 2px; }
-  .topbar .logo-sub { font-size: 15px; color: var(--text6); font-weight: 400; }
+  .topbar .logo-sub { font-size: 15px; color: var(--text6); font-weight: 400; margin-left: 4px;}
+
+  .topbar .version {
+    font-size: 10px;
+    color: var(--text6);
+    margin-left: 16px;
+    letter-spacing: 0px;
+  }
+
   .topbar .file-name { font-size: 15px; color: var(--text5); max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .topbar .file-info { font-size: 15px; color: var(--text6); }
   .topbar .spacer { flex: 1; }
@@ -146,11 +161,13 @@
   <div class="topbar">
     <span class="logo">FITS</span>
     <span class="logo-sub">VIEWER</span>
+    <span class="version">Ver 1.0.1</span>
     <div class="spacer"></div>
     <span class="file-name" id="fileName"></span>
     <span class="file-info" id="fileInfo"></span>
+    <select class="btn" id="hduSelect" style="display:none; max-width:260px; margin:0 18px;"></select>
     <button class="btn" id="openBtn">Open</button>
-    <input type="file" id="fileInput" accept=".fits,.fit,.fts" style="display:none">
+    <input type="file" id="fileInput" accept=".fits,.fit,.fts,.fz,.gz,.tz" style="display:none">
   </div>
 
   <div class="main">
@@ -198,6 +215,7 @@
           <div class="section-label">Pixel</div>
           <div id="pixelInfo" class="pixel-empty">Hover over image</div>
         </div>
+        <div id="noImageMsg" class="pixel-empty" style="display:none">No image data in this HDU layer</div>
       </div>
 
       <!-- Header panel -->
@@ -222,6 +240,11 @@
         <div class="sub">Supports BITPIX 8, 16, 32, −32, −64</div>
       </div>
       <canvas id="mainCanvas" style="display:none"></canvas>
+      <div class="drop-zone" id="noImageOverlay" style="display:none">
+        <div class="icon">∅</div>
+        <div class="msg">No image data in this HDU layer</div>
+        <div class="sub">Select another HDU to view an image</div>
+      </div>
       <div class="loading-overlay" id="loadingOverlay" style="display:none">
         <div class="loading-text">LOADING...</div>
       </div>
@@ -240,73 +263,486 @@
 </div>
 
 <script>
-// ── FITS Parser ──────────────────────────────────────────────
-function parseFITS(buffer) {
-  const bytes = new Uint8Array(buffer);
-  const headers = [];
-  let offset = 0;
-  let headerDone = false;
 
-  while (!headerDone && offset < bytes.length) {
-    for (let i = 0; i < 36; i++) {
-      const record = String.fromCharCode(...bytes.slice(offset + i * 80, offset + (i + 1) * 80));
-      const key = record.substring(0, 8).trim();
-      if (key === 'END') { headerDone = true; break; }
-      if (record[8] === '=' && record[9] === ' ') {
-        let valStr = record.substring(10, 80);
-        const slashIdx = valStr.indexOf('/');
-        let comment = '';
-        if (valStr.trim().startsWith("'")) {
-          const cq = valStr.indexOf("'", valStr.indexOf("'") + 1);
-          if (cq > 0 && slashIdx > cq) { comment = valStr.substring(slashIdx + 1).trim(); valStr = valStr.substring(0, slashIdx); }
-        } else if (slashIdx >= 0) { comment = valStr.substring(slashIdx + 1).trim(); valStr = valStr.substring(0, slashIdx); }
-        valStr = valStr.trim();
-        let value;
-        if (valStr.startsWith("'")) value = valStr.replace(/^'|'$/g, '').trim();
-        else if (valStr === 'T') value = true;
-        else if (valStr === 'F') value = false;
-        else if (valStr !== '') { value = Number(valStr); if (isNaN(value)) value = valStr; }
-        else value = '';
-        headers.push({ key, value, comment });
-      } else if (key === 'COMMENT' || key === 'HISTORY') {
-        headers.push({ key, value: record.substring(8).trim(), comment: '' });
+// ── Helpers: Big-endian primitives, RNG table, and RICE_1 tile decompression ──
+
+// Big-endian int32 / float64 from a DataView (FITS is big-endian)
+const beI32 = (dv, off) => dv.getInt32(off, false);
+const beU32 = (dv, off) => dv.getUint32(off, false);
+const beF64 = (dv, off) => dv.getFloat64(off, false);
+
+// Generate the 10,000-element random number lookup table (Rand[]) used by
+// SUBTRACTIVE_DITHER_1 (tiled image compression convention).
+// The FITS tiled-compression convention uses a fixed sequence (length 10000)
+// of floating values in [0,1), generated once and then recycled.
+// We use the widely-used Park–Miller "minimal standard" LCG:
+//
+//   seed = (16807 * seed) mod 2147483647
+//   Rand[i] = seed / 2147483647
+//
+// This matches the algorithm described in the FITS tiled image compression convention,
+// and is used by common implementations (e.g., CFITSIO / fitsjs). 
+let RAND_10000 = null;
+function getRand10000() {
+  if (RAND_10000) return RAND_10000;
+  const N = 10000;
+  const out = new Float32Array(N);
+  let seed = 1;
+  const MOD = 2147483647;
+  const MUL = 16807;
+
+  for (let i = 0; i < N; i++) {
+    seed = (seed * MUL) % MOD;
+    out[i] = seed / MOD;
+  }
+  RAND_10000 = out;
+  return out;
+}
+
+class BitReader {
+  constructor(u8) {
+    this.u8 = u8;
+    this.i = 0;
+    this.bit = 0; // 0..7, MSB-first
+  }
+  readBit() {
+    if (this.i >= this.u8.length) return 0;
+    const b = (this.u8[this.i] >> (7 - this.bit)) & 1;
+    this.bit++;
+    if (this.bit === 8) { this.bit = 0; this.i++; }
+    return b;
+  }
+  readBits(n) {
+    let v = 0;
+    for (let k = 0; k < n; k++) v = (v << 1) | this.readBit();
+    return v >>> 0;
+  }
+}
+
+// Undo Rice mapping + apply pixel differencing (32-bit int flavor).
+function riceUnmapDiff(prevU32, mappedU32) {
+  // inverse of mapping:
+  //   if diff >= 0: mapped = diff * 2
+  //   if diff <  0: mapped = (-diff) * 2 - 1
+  let diff;
+  if ((mappedU32 & 1) === 0) {
+    diff = (mappedU32 >>> 1) | 0;
+  } else {
+    diff = -(((mappedU32 + 1) >>> 1) | 0);
+  }
+  const next = (prevU32 + (diff | 0)) >>> 0;
+  return next;
+}
+
+// Decode a single Rice_1-compressed int32 tile.
+// - `npix`: number of pixels in the tile (tileX * tileY for this tile)
+// - `nblock`: coding block size (ZBLOCKSZ; typically 32)
+function riceDecompressInt32(compBytes, npix, nblock = 32) {
+  const br = new BitReader(compBytes);
+  // First 32 bits is the *seed pixel* (see CFITSIO ricecomp.c).
+  // The first coded difference is always 0, so the first output pixel equals this seed value.
+  const first = br.readBits(32) >>> 0;
+  let last = first;
+
+  const out = new Int32Array(npix);
+  const fsbits = 5;
+  const fsmax = 25;
+  const specialHighEntropy = fsmax + 1; // 26
+
+  for (let i = 0; i < npix; i += nblock) {
+    const thisblock = Math.min(nblock, npix - i);
+    const fsCode = br.readBits(fsbits);
+
+    if (fsCode === 0) {
+      // All differences are zero in this block
+      for (let j = 0; j < thisblock; j++) {
+        // mapped diff = 0
+        last = riceUnmapDiff(last, 0);
+        out[i + j] = last | 0;
+      }
+      continue;
+    }
+
+    if (fsCode === specialHighEntropy) {
+      // High entropy: differences stored directly as 32-bit mapped values
+      for (let j = 0; j < thisblock; j++) {
+        const mapped = br.readBits(32) >>> 0;
+        last = riceUnmapDiff(last, mapped);
+        out[i + j] = last | 0;
+      }
+      continue;
+    }
+
+    const fs = (fsCode - 1) | 0;
+    for (let j = 0; j < thisblock; j++) {
+      // Unary-coded "top": count leading zeros until a 1
+      let top = 0;
+      while (br.readBit() === 0) top++;
+      let mapped = (top << fs) >>> 0;
+      if (fs > 0) mapped = (mapped | br.readBits(fs)) >>> 0;
+
+      last = riceUnmapDiff(last, mapped);
+      out[i + j] = last | 0;
+    }
+  }
+  return out;
+}
+
+// Decompress a tiled-compressed image stored as a BINTABLE (ZIMAGE=T) with RICE_1.
+function decompressTiledRiceImage(buffer, hdu, getH) {
+  const headers = hdu.headers;
+  const zcmptype = getH(headers, 'ZCMPTYPE');
+  if (zcmptype !== 'RICE_1') return null;
+
+  const width  = getH(headers, 'ZNAXIS1');
+  const height = getH(headers, 'ZNAXIS2');
+  const tile1  = getH(headers, 'ZTILE1') || width;
+  const tile2  = getH(headers, 'ZTILE2') || 1;
+  const nblock = getH(headers, 'ZBLOCKSZ') || 32;
+  const zdither0 = getH(headers, 'ZDITHER0') || 1;
+  const zquantiz = getH(headers, 'ZQUANTIZ') || '';
+
+  if (!(typeof width === 'number' && typeof height === 'number' && typeof tile1 === 'number' && typeof tile2 === 'number')) {
+    return null;
+  }
+
+  const tfields = getH(headers, 'TFIELDS') || 0;
+
+  function colIndexByName(name) {
+    const nameU = String(name).toUpperCase();
+    for (let i = 1; i <= tfields; i++) {
+      const t = getH(headers, 'TTYPE' + i);
+      if (t && String(t).toUpperCase() === nameU) return i;
+    }
+    return -1;
+  }
+
+  const colComp = colIndexByName('COMPRESSED_DATA');
+  const colScale = colIndexByName('ZSCALE');
+  const colZero  = colIndexByName('ZZERO');
+  if (colComp < 0) return null;
+
+  const rowLen = getH(headers, 'NAXIS1');
+  const nRows  = getH(headers, 'NAXIS2');
+  const pcount = getH(headers, 'PCOUNT') || 0;
+
+  if (!(typeof rowLen === 'number' && typeof nRows === 'number')) return null;
+
+  // Column byte offsets within each row.
+  // For this viewer we handle the common layout used by fpack:
+  //   1) COMPRESSED_DATA: 'P' descriptor (8 bytes)
+  //   2) ZSCALE: float64 (8 bytes)
+  //   3) ZZERO:  float64 (8 bytes)
+  // If your file has a different column order, we compute offsets by walking TFORMs.
+  const tformSize = (tform) => {
+    // Minimal parser for TFORM like: '1PB(1324)', '1D', '1E', etc.
+    const s = String(tform || '').trim().toUpperCase();
+    const m = s.match(/^(\d+)?\s*([LXBIAJKEDCMPQ])(?:.*)?$/);
+    if (!m) return 0;
+    const rep = m[1] ? parseInt(m[1], 10) : 1;
+    const code = m[2];
+    // Sizes per FITS table spec
+    const sz = { L:1, X:0, B:1, I:2, J:4, K:8, A:1, E:4, D:8, C:8, M:16, P:8, Q:16 }[code] || 0;
+    return rep * sz;
+  };
+
+  const colOffset = (colIdx) => {
+    let off = 0;
+    for (let i = 1; i < colIdx; i++) {
+      off += tformSize(getH(headers, 'TFORM' + i));
+    }
+    return off;
+  };
+
+  const offComp = colOffset(colComp);
+  const offScale = (colScale > 0) ? colOffset(colScale) : null;
+  const offZero  = (colZero  > 0) ? colOffset(colZero)  : null;
+
+  const dvAll = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+
+  const tableStart = hdu.dataStart;
+  const heapStart  = tableStart + rowLen * nRows;
+
+  const tilesX = Math.ceil(width / tile1);
+  const tilesY = Math.ceil(height / tile2);
+  const nTilesExpected = tilesX * tilesY;
+
+  // We store pixels as Float64 for consistent downstream stretching
+  const img = new Float64Array(width * height);
+
+  const rand = getRand10000();
+  const N_RANDOM = 10000;
+  const NULL_VALUE = -2147483647;
+  const ZERO_VALUE = -2147483646;
+
+  // Decode each tile row (tile number = row number in table, starting at 1). 
+  const nTiles = Math.min(nRows, nTilesExpected);
+
+  for (let tileIdx0 = 0; tileIdx0 < nTiles; tileIdx0++) {
+    const rowOff = tableStart + tileIdx0 * rowLen;
+
+    // Variable-length array descriptor: (nelem, offset) (both 32-bit ints; big endian)
+    const byteCount = beI32(dvAll, rowOff + offComp) | 0;
+    const heapOff   = beI32(dvAll, rowOff + offComp + 4) | 0;
+
+    const scale = (offScale != null) ? beF64(dvAll, rowOff + offScale) : 1.0;
+    const zero  = (offZero  != null) ? beF64(dvAll, rowOff + offZero)  : 0.0;
+
+    if (byteCount <= 0) continue;
+    if (heapOff < 0 || heapOff + byteCount > pcount) continue;
+
+    const comp = bytes.subarray(heapStart + heapOff, heapStart + heapOff + byteCount);
+
+    // tile dimensions for this tile (edge tiles may be smaller)
+    const tileX = tileIdx0 % tilesX;
+    const tileY = Math.floor(tileIdx0 / tilesX);
+    const x0 = tileX * tile1;
+    const y0 = tileY * tile2;
+    const thisTileW = Math.min(tile1, width - x0);
+    const thisTileH = Math.min(tile2, height - y0);
+    const npix = thisTileW * thisTileH;
+
+    // Decompress int32 values for the tile
+    const itileFull = riceDecompressInt32(comp, tile1 * tile2, nblock); // full tile buffer size
+    // Unquantize (SUBTRACTIVE_DITHER_1) if needed, else linear unscale.
+    const ftile = new Float64Array(tile1 * tile2);
+
+    if (String(zquantiz).toUpperCase().includes('SUBTRACTIVE_DITHER_1')) {
+      // As documented in fitsjs readme and tiled-compression convention. 
+      const Ntile = tileIdx0 + 1; // 1-based
+      // iseed0 = Ntile + ZDITHER0 - 1
+      let iseed0 = (Ntile + (zdither0 | 0) - 1) | 0;
+      // iseed1 = (iseed0 - 1) % N_RANDOM
+      let iseed1 = ((iseed0 - 1) % N_RANDOM + N_RANDOM) % N_RANDOM;
+      // r_i = int(Rand[iseed1] * 500)
+      let r_i = Math.floor(rand[iseed1] * 500.0);
+
+      for (let ii = 0; ii < ftile.length; ii++) {
+        const v = itileFull[ii] | 0;
+        if (v === NULL_VALUE) {
+          ftile[ii] = NaN;
+        } else if (v === ZERO_VALUE) {
+          ftile[ii] = 0.0;
+        } else {
+          ftile[ii] = ((v - rand[r_i] + 0.5) * scale + zero);
+        }
+        // advance random index
+        r_i++;
+        if (r_i === N_RANDOM) {
+          iseed1++;
+          if (iseed1 === N_RANDOM) iseed1 = 0;
+          r_i = Math.floor(rand[iseed1] * 500.0);
+        }
+      }
+    } else {
+      for (let ii = 0; ii < ftile.length; ii++) ftile[ii] = itileFull[ii] * scale + zero;
+    }
+
+    // Paste into full image (only the valid part for edge tiles)
+    for (let yy = 0; yy < thisTileH; yy++) {
+      const dstRow = (y0 + yy) * width + x0;
+      const srcRow = yy * tile1;
+      for (let xx = 0; xx < thisTileW; xx++) {
+        img[dstRow + xx] = ftile[srcRow + xx];
       }
     }
-    offset += 2880;
   }
 
-  const getH = k => headers.find(h => h.key === k)?.value;
-  const bitpix = getH('BITPIX'), naxis = getH('NAXIS');
-  const naxis1 = getH('NAXIS1'), naxis2 = getH('NAXIS2') || 1;
-  const bzero = getH('BZERO') || 0, bscale = getH('BSCALE') || 1;
+  return { width, height, pixels: img };
+}
+// ── FITS Parser (multi-HDU) ──────────────────────────────────
+// This viewer supports *multiple* HDUs. Each HDU may have:
+// - header only (NAXIS = 0, or missing image axes)
+// - image data (2D image: NAXIS>=2 with NAXIS1 & NAXIS2)
+// - other data types (tables etc.) -> skipped but headers are shown
+function parseFITSAll(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const dvAll = new DataView(buffer);
+  const hdus = [];
+  let offset = 0;
+  const total = bytes.length;
 
-  if (!naxis1 || naxis < 2) return { headers, error: 'No 2D image data found' };
+  const readCard = (start) => {
+    // 80 chars, ASCII
+    return String.fromCharCode(...bytes.slice(start, start + 80));
+  };
 
-  const width = naxis1, height = naxis2;
-  const dv = new DataView(buffer, offset);
-  const pixels = new Float64Array(width * height);
-  const bpp = { 8: 1, 16: 2, 32: 4, '-32': 4, '-64': 8 }[bitpix];
-  if (!bpp) return { headers, error: `Unsupported BITPIX: ${bitpix}` };
+  const parseHeader = (startOffset) => {
+    const headers = [];
+    let off = startOffset;
+    let headerDone = false;
+    let blocks = 0;
 
-  for (let i = 0; i < width * height; i++) {
-    const bo = i * bpp;
-    if (bo + bpp > dv.byteLength) break;
-    let raw;
-    switch (bitpix) {
-      case 8: raw = dv.getUint8(bo); break;
-      case 16: raw = dv.getInt16(bo, false); break;
-      case 32: raw = dv.getInt32(bo, false); break;
-      case -32: raw = dv.getFloat32(bo, false); break;
-      case -64: raw = dv.getFloat64(bo, false); break;
+    while (!headerDone && off + 2880 <= total) {
+      // FITS header is a sequence of 80-char cards, padded to 2880-byte blocks.
+      for (let i = 0; i < 36; i++) {
+        const card = readCard(off + i * 80);
+        const key = card.substring(0, 8).trim();
+        if (key === 'END') { headerDone = true; break; }
+
+        if (card[8] === '=' && card[9] === ' ') {
+          let valStr = card.substring(10, 80);
+          const slashIdx = valStr.indexOf('/');
+          let comment = '';
+
+          // Preserve comment correctly for quoted strings
+          if (valStr.trim().startsWith("'")) {
+            const first = valStr.indexOf("'");
+            const second = valStr.indexOf("'", first + 1);
+            if (second > 0 && slashIdx > second) {
+              comment = valStr.substring(slashIdx + 1).trim();
+              valStr = valStr.substring(0, slashIdx);
+            }
+          } else if (slashIdx >= 0) {
+            comment = valStr.substring(slashIdx + 1).trim();
+            valStr = valStr.substring(0, slashIdx);
+          }
+
+          valStr = valStr.trim();
+          let value;
+          if (valStr.startsWith("'")) value = valStr.replace(/^'|'$/g, '').trim();
+          else if (valStr === 'T') value = true;
+          else if (valStr === 'F') value = false;
+          else if (valStr !== '') { value = Number(valStr); if (isNaN(value)) value = valStr; }
+          else value = '';
+          headers.push({ key, value, comment });
+        } else if (key === 'COMMENT' || key === 'HISTORY') {
+          headers.push({ key, value: card.substring(8).trim(), comment: '' });
+        }
+      }
+      off += 2880;
+      blocks++;
+      if (blocks > 100000) break; // safety
     }
-    pixels[i] = bzero + bscale * raw;
+    return { headers, headerEnd: off, headerOk: headerDone };
+  };
+
+  const getH = (headers, k) => headers.find(h => h.key === k)?.value;
+
+  const bytesPerPixel = (bitpix) => {
+    const map = { 8: 1, 16: 2, 32: 4, '-32': 4, '-64': 8 };
+    return map[bitpix] || null;
+  };
+
+  while (offset + 2880 <= total) {
+    const { headers, headerEnd, headerOk } = parseHeader(offset);
+    if (!headerOk) break;
+
+    const bitpix = getH(headers, 'BITPIX');
+    const naxis  = getH(headers, 'NAXIS');
+    const bzero  = getH(headers, 'BZERO')  || 0;
+    const bscale = getH(headers, 'BSCALE') || 1;
+    const pcount = getH(headers, 'PCOUNT') || 0;
+    const gcount = getH(headers, 'GCOUNT') || 1;
+
+    // Compute data size in bytes (works for images; for tables this still allows us to skip payload)
+    let dataBytes = 0;
+    if (typeof naxis === 'number' && naxis > 0 && typeof bitpix === 'number') {
+      const bpp = bytesPerPixel(bitpix);
+      if (bpp) {
+        let nElem = 1;
+        for (let ax = 1; ax <= naxis; ax++) {
+          const n = getH(headers, 'NAXIS' + ax);
+          if (typeof n === 'number' && n > 0) nElem *= n;
+          else { nElem = 0; break; }
+        }
+        dataBytes = (nElem * bpp * (gcount || 1)) + (pcount || 0);
+      }
+    }
+
+    const dataStart = headerEnd;
+    let dataEnd = dataStart + dataBytes;
+    if (dataEnd > total) dataEnd = total;
+
+    // Pad to 2880 boundary
+    const pad = (2880 - (dataBytes % 2880)) % 2880;
+    let nextOffset = dataStart + dataBytes + pad;
+    if (nextOffset > total) nextOffset = total;
+
+    // Detect (uncompressed) 2D image payload.
+    // NOTE: Many survey FITS are *tiled-compressed* (fpack) images stored as BINTABLE with ZIMAGE=T.
+    // In that case NAXIS1/NAXIS2 describe the table, while ZNAXIS* describe the image.
+    // This viewer does not implement RICE_1 / GZIP_1 tile decompression, so we must NOT
+    // misinterpret the table as a tiny image (e.g., 24 x 4094).
+    const zimage = getH(headers, 'ZIMAGE') === true;
+    const zcmptype = getH(headers, 'ZCMPTYPE');
+    const znaxis1 = getH(headers, 'ZNAXIS1');
+    const znaxis2 = getH(headers, 'ZNAXIS2');
+
+    const naxis1 = getH(headers, 'NAXIS1');
+    const naxis2 = getH(headers, 'NAXIS2') || 1;
+    const is2DImage = !zimage && typeof naxis === 'number' && naxis >= 2 && typeof naxis1 === 'number' && typeof naxis2 === 'number'
+                      && typeof bitpix === 'number' && !!bytesPerPixel(bitpix);
+
+    const hdu = {
+      headers, bitpix, bzero, bscale, naxis, dataBytes, dataStart, dataEnd,
+      width: null, height: null, imageData: null,
+      // For tiled-compressed images (fpack)
+      isCompressedImage: zimage,
+      compressedInfo: zimage ? {
+        zcmptype: zcmptype || 'UNKNOWN',
+        width: (typeof znaxis1 === 'number') ? znaxis1 : null,
+        height: (typeof znaxis2 === 'number') ? znaxis2 : null,
+      } : null
+    };
+
+    if (is2DImage && dataBytes > 0) {
+      const width = naxis1, height = naxis2;
+      hdu.width = width; hdu.height = height;
+
+      const dv = new DataView(buffer, dataStart, Math.max(0, dataEnd - dataStart));
+      const pixels = new Float64Array(width * height);
+      const bpp = bytesPerPixel(bitpix);
+
+      for (let i = 0; i < width * height; i++) {
+        const bo = i * bpp;
+        if (bo + bpp > dv.byteLength) break;
+        let raw;
+        switch (bitpix) {
+          case 8: raw = dv.getUint8(bo); break;
+          case 16: raw = dv.getInt16(bo, false); break;
+          case 32: raw = dv.getInt32(bo, false); break;
+          case -32: raw = dv.getFloat32(bo, false); break;
+          case -64: raw = dv.getFloat64(bo, false); break;
+          default: raw = 0;
+        }
+        pixels[i] = bzero + bscale * raw;
+      }
+      hdu.imageData = pixels;
+    }
+    // If this HDU is a tiled-compressed image (fpack) stored as a BINTABLE (ZIMAGE=T),
+    // try to decompress and reconstruct the full image.
+    if (!hdu.imageData && zimage) {
+      const dec = decompressTiledRiceImage(buffer, hdu, getH);
+      if (dec && dec.pixels && dec.width && dec.height) {
+        hdu.width = dec.width;
+        hdu.height = dec.height;
+        hdu.imageData = dec.pixels;
+      }
+    }
+
+
+    hdus.push(hdu);
+    offset = nextOffset;
+
+    // If remaining bytes are all zeros, stop (common for padding at EOF)
+    if (offset >= total) break;
+    let tailAllZero = true;
+    for (let k = offset; k < Math.min(total, offset + 2880); k++) { if (bytes[k] !== 0) { tailAllZero = false; break; } }
+    if (tailAllZero) break;
   }
-  return { headers, imageData: pixels, width, height, bitpix, bzero, bscale };
+
+  if (!hdus.length) return { hdus: [], error: 'No FITS HDU found' };
+  return { hdus };
 }
 
 // ── Stretch & Color Maps ─────────────────────────────────────
 const stretches = {
   linear: v => v,
+  // ZSCALE is implemented as an *auto-level* algorithm (sets vmin/vmax).
+  // The stretch itself is linear once vmin/vmax are determined.
+  zscale: v => v,
   log: v => Math.log1p(v * 1000) / Math.log1p(1000),
   sqrt: v => Math.sqrt(v),
   asinh: v => Math.asinh(v * 10) / Math.asinh(10),
@@ -332,11 +768,117 @@ const cmaps = {
 };
 
 // ── State ────────────────────────────────────────────────────
-let fits = null, curStretch = 'asinh', curCmap = 'grayscale';
+let fitsFile = null;      // { hdus: [...] }
+let fits = null;          // current HDU object
+let curHduIndex = 0;
+let curStretch = 'asinh', curCmap = 'grayscale';
 let vmin = 0, vmax = 1, dataMin = 0, dataMax = 1;
 let zoom = 1, panX = 0, panY = 0;
 let dragging = false, dragStartX = 0, dragStartY = 0, dragPanX = 0, dragPanY = 0;
 let hist = null;
+let currentWCS = null;    // parsed WCS for current HDU (or null)
+
+// ── WCS (simple TAN) ──────────────────────────────────────────
+// Supports common FITS WCS keywords for celestial TAN:
+//   CTYPE1/2, CRVAL1/2, CRPIX1/2, (CDij) or (PCij + CDELT1/2)
+function headerVal(headers, key) {
+  const k = String(key).toUpperCase();
+  const h = headers?.find(x => String(x.key).toUpperCase() === k);
+  return h ? h.value : undefined;
+}
+
+function buildWCS(headers) {
+  if (!headers) return null;
+
+  const ctype1 = String(headerVal(headers, 'CTYPE1') ?? '');
+  const ctype2 = String(headerVal(headers, 'CTYPE2') ?? '');
+  const isCelestial = ctype1.startsWith('RA') && ctype2.startsWith('DEC');
+  if (!isCelestial) return null;
+
+  const crval1 = headerVal(headers, 'CRVAL1');
+  const crval2 = headerVal(headers, 'CRVAL2');
+  const crpix1 = headerVal(headers, 'CRPIX1');
+  const crpix2 = headerVal(headers, 'CRPIX2');
+  if (![crval1, crval2, crpix1, crpix2].every(v => typeof v === 'number' && isFinite(v))) return null;
+
+  let cd11 = headerVal(headers, 'CD1_1');
+  let cd12 = headerVal(headers, 'CD1_2');
+  let cd21 = headerVal(headers, 'CD2_1');
+  let cd22 = headerVal(headers, 'CD2_2');
+
+  if (![cd11, cd12, cd21, cd22].every(v => typeof v === 'number' && isFinite(v))) {
+    const cdelt1 = headerVal(headers, 'CDELT1');
+    const cdelt2 = headerVal(headers, 'CDELT2');
+    if (![cdelt1, cdelt2].every(v => typeof v === 'number' && isFinite(v))) return null;
+
+    const pc11 = (typeof headerVal(headers, 'PC1_1') === 'number') ? headerVal(headers, 'PC1_1') : 1;
+    const pc12 = (typeof headerVal(headers, 'PC1_2') === 'number') ? headerVal(headers, 'PC1_2') : 0;
+    const pc21 = (typeof headerVal(headers, 'PC2_1') === 'number') ? headerVal(headers, 'PC2_1') : 0;
+    const pc22 = (typeof headerVal(headers, 'PC2_2') === 'number') ? headerVal(headers, 'PC2_2') : 1;
+
+    cd11 = pc11 * cdelt1;
+    cd12 = pc12 * cdelt1;
+    cd21 = pc21 * cdelt2;
+    cd22 = pc22 * cdelt2;
+  }
+
+  if (![cd11, cd12, cd21, cd22].every(v => typeof v === 'number' && isFinite(v))) return null;
+
+  const proj = (ctype1.includes('-TAN') && ctype2.includes('-TAN')) ? 'TAN' : 'LINEAR';
+  return { crval1, crval2, crpix1, crpix2, cd11, cd12, cd21, cd22, proj };
+}
+
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+
+function wrapRaDeg(deg) {
+  let d = deg % 360;
+  if (d < 0) d += 360;
+  return d;
+}
+
+function raDegToHMS(deg) {
+  const totalSec = wrapRaDeg(deg) * 240; // 1 deg = 240 sec of time
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec - h * 3600) / 60);
+  const s = totalSec - h * 3600 - m * 60;
+  const ss = s.toFixed(3).padStart(6, '0');
+  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${ss}`;
+}
+
+function decDegToDMS(deg) {
+  const sign = deg < 0 ? '-' : '+';
+  const a = Math.abs(deg);
+  const d = Math.floor(a);
+  const m = Math.floor((a - d) * 60);
+  const s = (a - d - m / 60) * 3600;
+  const ss = s.toFixed(3).padStart(6, '0');
+  return `${sign}${String(d).padStart(2,'0')}:${String(m).padStart(2,'0')}:${ss}`;
+}
+
+function pixToWorld(wcs, x1, y1) {
+  const dx = x1 - wcs.crpix1;
+  const dy = y1 - wcs.crpix2;
+  const xi = wcs.cd11 * dx + wcs.cd12 * dy;   // degrees
+  const eta = wcs.cd21 * dx + wcs.cd22 * dy;  // degrees
+
+  if (wcs.proj === 'TAN') {
+    const ra0 = wcs.crval1 * DEG2RAD;
+    const dec0 = wcs.crval2 * DEG2RAD;
+    const xir = xi * DEG2RAD;
+    const etar = eta * DEG2RAD;
+
+    const sinDec0 = Math.sin(dec0);
+    const cosDec0 = Math.cos(dec0);
+
+    const denom = cosDec0 - etar * sinDec0;
+    const ra = Math.atan2(xir, denom) + ra0;
+    const dec = Math.atan2(sinDec0 + etar * cosDec0, Math.sqrt(denom * denom + xir * xir));
+    return { raDeg: wrapRaDeg(ra * RAD2DEG), decDeg: dec * RAD2DEG };
+  } else {
+    return { raDeg: wrapRaDeg(wcs.crval1 + xi), decDeg: wcs.crval2 + eta };
+  }
+}
 
 // ── DOM refs ─────────────────────────────────────────────────
 const $ = id => document.getElementById(id);
@@ -353,34 +895,39 @@ function loadFile(file) {
   const reader = new FileReader();
   reader.onload = e => {
     try {
-      const result = parseFITS(e.target.result);
-      if (result.error) { showError(result.error); fits = null; }
+      const parsed = parseFITSAll(e.target.result);
+      if (parsed.error) { showError(parsed.error); fitsFile = null; fits = null; }
       else {
-        fits = result;
-        // Compute histogram
-        let mn = Infinity, mx = -Infinity;
-        for (let i = 0; i < fits.imageData.length; i++) {
-          const v = fits.imageData[i]; if (!isFinite(v)) continue;
-          if (v < mn) mn = v; if (v > mx) mx = v;
-        }
-        dataMin = mn; dataMax = mx;
-        hist = new Uint32Array(256);
-        const range = mx - mn || 1;
-        for (let i = 0; i < fits.imageData.length; i++) {
-          const v = fits.imageData[i]; if (!isFinite(v)) continue;
-          hist[Math.min(255, Math.floor(((v - mn) / range) * 256))]++;
-        }
-        autoStretch();
-        setupSliders();
-        renderHeaders();
+        fitsFile = parsed;
+
+        // Build HDU selector
+        const sel = $('hduSelect');
+        sel.innerHTML = '';
+        fitsFile.hdus.forEach((hdu, idx) => {
+          const hasImg = !!hdu.imageData;
+          let label = `HDU ${idx}`;
+          if (hasImg) {
+            label += ` (Image ${hdu.width}×${hdu.height})`;
+          } else if (hdu.isCompressedImage && hdu.compressedInfo?.width && hdu.compressedInfo?.height) {
+            label += ` (Compressed ${hdu.compressedInfo.width}×${hdu.compressedInfo.height}, ${hdu.compressedInfo.zcmptype})`;
+          }
+          const opt = document.createElement('option');
+          opt.value = String(idx);
+          opt.textContent = label;
+          sel.appendChild(opt);
+        });
+        sel.style.display = 'inline-block';
+
+        // Default: show HDU 0 (as requested). User can change.
+        setHDU(0);
+
         sidebar.classList.remove('hidden');
         dropZone.style.display = 'none';
-        canvas.style.display = 'block';
-        $('fileInfo').textContent = `${fits.width} × ${fits.height}  |  BITPIX ${fits.bitpix}`;
-        renderImage();
-        setTimeout(fitToView, 50);
+
+        // Header is always available for the selected HDU
+        renderHeaders();
       }
-    } catch (err) { showError('Parse error: ' + err.message); fits = null; }
+    } catch (err) { showError('Parse error: ' + err.message); fitsFile = null; fits = null; }
     $('loadingOverlay').style.display = 'none';
   };
   reader.readAsArrayBuffer(file);
@@ -391,8 +938,89 @@ function showError(msg) {
   setTimeout(() => t.style.display = 'none', 5000);
 }
 
+function setHDU(index) {
+  if (!fitsFile?.hdus?.length) return;
+  curHduIndex = Math.max(0, Math.min(fitsFile.hdus.length - 1, index));
+  fits = fitsFile.hdus[curHduIndex];
+  currentWCS = buildWCS(fits?.headers);
+
+
+  // Update selector UI
+  const sel = $('hduSelect');
+  if (sel) sel.value = String(curHduIndex);
+
+  // Update file info line
+  if (fits?.imageData) $('fileInfo').textContent = `${fits.width} × ${fits.height}  |  BITPIX ${fits.bitpix}  |  HDU ${curHduIndex}`;
+  else $('fileInfo').textContent = `HDU ${curHduIndex}  |  (no image)`;
+
+  // Prepare view based on HDU content
+  if (fits?.imageData) {
+    computeHistogramAndRange();
+    setupSliders();
+    if (curStretch === 'zscale') zscaleStretch();
+    else autoStretch();
+    $('noImageMsg').style.display = 'none';
+    $('noImageOverlay').style.display = 'none';
+    canvas.style.display = 'block';
+    renderImage();
+    setTimeout(fitToView, 50);
+  } else {
+    // No image: show overlay, keep headers accessible
+    hist = null;
+    $('statusRange').textContent = '';
+    $('statusStretch').textContent = '';
+    $('statusCmap').textContent = '';
+    $('statusCursor').textContent = '';
+    $('pixelInfo').className = 'pixel-empty';
+    $('pixelInfo').textContent = 'No image';
+
+    // If this is a tiled-compressed image (fpack), explain why it cannot be rendered.
+    if (fits?.isCompressedImage) {
+      const ci = fits.compressedInfo || {};
+      const dims = (ci.width && ci.height) ? `${ci.width}×${ci.height}` : 'unknown size';
+      const typ  = ci.zcmptype || 'UNKNOWN';
+      const msg = `This HDU contains a tiled-compressed image (${typ}, ${dims}).\n` +
+                  `This viewer could not decompress this tiled-compressed image (unsupported compression or layout).\n` +
+                  `Please convert it to an uncompressed FITS (e.g., funpack) to display.`;
+      $('noImageMsg').textContent = msg;
+      $('noImageOverlay').querySelector('.msg').textContent = 'Compressed image (not decoded)';
+      $('noImageOverlay').querySelector('.sub').textContent = `Type: ${typ} | Size: ${dims} | Convert with funpack to view.`;
+    } else {
+      // Standard no-image HDU (header-only etc.)
+      $('noImageMsg').textContent = 'No image data in this HDU layer';
+      $('noImageOverlay').querySelector('.msg').textContent = 'No image data in this HDU layer';
+      $('noImageOverlay').querySelector('.sub').textContent = 'Select another HDU to view an image';
+    }
+
+    $('noImageMsg').style.display = 'block';
+    canvas.style.display = 'none';
+    $('noImageOverlay').style.display = 'flex';
+    drawHistogram(); // will clear
+  }
+
+  renderHeaders();
+}
+
+function computeHistogramAndRange() {
+  if (!fits?.imageData) return;
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < fits.imageData.length; i++) {
+    const v = fits.imageData[i]; if (!isFinite(v)) continue;
+    if (v < mn) mn = v; if (v > mx) mx = v;
+  }
+  dataMin = mn; dataMax = mx;
+
+  hist = new Uint32Array(256);
+  const range = (mx - mn) || 1;
+  for (let i = 0; i < fits.imageData.length; i++) {
+    const v = fits.imageData[i]; if (!isFinite(v)) continue;
+    const bin = Math.min(255, Math.max(0, Math.floor(((v - mn) / range) * 256)));
+    hist[bin]++;
+  }
+}
+
 function autoStretch() {
-  if (!fits) return;
+  if (!fits?.imageData) return;
   const sorted = Float64Array.from(fits.imageData).filter(v => isFinite(v));
   sorted.sort();
   vmin = sorted[Math.floor(sorted.length * 0.005)];
@@ -400,8 +1028,80 @@ function autoStretch() {
   updateSliderValues();
 }
 
+// IRAF-like ZSCALE (approximation)
+// Sets (vmin, vmax) based on a robust linear fit to sorted sampled pixels.
+function zscaleStretch({ nsamp = 1200, contrast = 0.25 } = {}) {
+  if (!fits?.imageData) return;
+
+  const { imageData, width, height } = fits;
+
+  // 1) Sample pixels on a coarse grid to avoid huge allocations.
+  const totalPix = width * height;
+  const step = Math.max(1, Math.floor(Math.sqrt(totalPix / nsamp)));
+  const sample = [];
+  for (let y = 0; y < height; y += step) {
+    const row0 = y * width;
+    for (let x = 0; x < width; x += step) {
+      const v = imageData[row0 + x];
+      if (isFinite(v)) sample.push(v);
+    }
+  }
+  if (sample.length < 20) {
+    autoStretch();
+    return;
+  }
+
+  // 2) Sort sampled pixels.
+  sample.sort((a, b) => a - b);
+  const n = sample.length;
+
+  // 3) Use the middle 50% for a stable slope estimate.
+  const lo = Math.floor(n * 0.25);
+  const hi = Math.floor(n * 0.75);
+  const mid = (n - 1) / 2;
+  const median = sample[Math.floor(mid)];
+
+  // Fit y = a + b*x to (x=index, y=sample[index]) in [lo, hi)
+  let sumX = 0, sumY = 0, sumXX = 0, sumXY = 0, m = 0;
+  for (let i = lo; i < hi; i++) {
+    const x = i;
+    const y = sample[i];
+    sumX += x; sumY += y; sumXX += x * x; sumXY += x * y; m++;
+  }
+  const denom = (m * sumXX - sumX * sumX);
+  let slope = 0;
+  if (denom !== 0) slope = (m * sumXY - sumX * sumY) / denom;
+
+  // 4) Derive z1/z2 similar to IRAF: scale slope by 1/contrast.
+  // If slope is ~0, fall back to robust percentiles.
+  if (!isFinite(slope) || Math.abs(slope) < 1e-30) {
+    vmin = sample[Math.floor(n * 0.005)];
+    vmax = sample[Math.floor(n * 0.995)];
+    updateSliderValues();
+    return;
+  }
+
+  let z1 = median + (0 - mid) * (slope / contrast);
+  let z2 = median + ((n - 1) - mid) * (slope / contrast);
+  if (z1 > z2) { const t = z1; z1 = z2; z2 = t; }
+
+  // 5) Clamp to actual data min/max (computed elsewhere).
+  z1 = Math.max(dataMin, Math.min(dataMax, z1));
+  z2 = Math.max(dataMin, Math.min(dataMax, z2));
+  if (z2 - z1 <= 0) {
+    // If clamping collapsed the range, fall back.
+    vmin = sample[Math.floor(n * 0.005)];
+    vmax = sample[Math.floor(n * 0.995)];
+  } else {
+    vmin = z1;
+    vmax = z2;
+  }
+  updateSliderValues();
+}
+
 function setupSliders() {
-  const step = (dataMax - dataMin) / 1000;
+  if (!fits?.imageData) return;
+  const step = (dataMax - dataMin) / 1000 || 1;
   const s1 = $('vminSlider'), s2 = $('vmaxSlider');
   s1.min = s2.min = dataMin; s1.max = s2.max = dataMax;
   s1.step = s2.step = step;
@@ -453,10 +1153,10 @@ function updateCanvas() {
 }
 
 function drawHistogram() {
-  if (!hist) return;
   const c = $('histCanvas'); c.width = 256; c.height = 48;
   const ctx = c.getContext('2d');
   ctx.clearRect(0, 0, 256, 48);
+  if (!hist) return;
   const mx = Math.max(...hist);
   ctx.fillStyle = 'rgba(120,180,255,0.35)';
   for (let i = 0; i < 256; i++) {
@@ -474,7 +1174,7 @@ function drawHistogram() {
 }
 
 function fitToView() {
-  if (!fits) return;
+  if (!fits?.imageData) return;
   const rect = canvasArea.getBoundingClientRect();
   const sx = rect.width / fits.width, sy = rect.height / fits.height;
   zoom = Math.min(sx, sy) * 0.95;
@@ -510,7 +1210,15 @@ function buildChips(containerId, items, active, onClick) {
   });
 }
 
-function setStretch(s) { curStretch = s; buildChips('stretchBtns', Object.keys(stretches), curStretch, setStretch); renderImage(); }
+function setStretch(s) {
+  curStretch = s;
+  // ZSCALE is an auto-leveling algorithm. When selected, recompute vmin/vmax.
+  if (s === 'zscale') {
+    zscaleStretch();
+  }
+  buildChips('stretchBtns', Object.keys(stretches), curStretch, setStretch);
+  renderImage();
+}
 function setCmap(c) { curCmap = c; buildChips('cmapBtns', Object.keys(cmaps), curCmap, setCmap); renderImage(); }
 
 buildChips('stretchBtns', Object.keys(stretches), curStretch, setStretch);
@@ -529,6 +1237,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
 
 // ── Events ───────────────────────────────────────────────────
 $('openBtn').onclick = () => fileInput.click();
+$('hduSelect').onchange = e => setHDU(Number(e.target.value));
 fileInput.onchange = e => loadFile(e.target.files?.[0]);
 dropZone.onclick = () => fileInput.click();
 $('autoStretchBtn').onclick = () => { autoStretch(); renderImage(); };
@@ -582,8 +1291,33 @@ window.onmousemove = e => {
       const si = (fits.height - 1 - iy) * fits.width + ix;
       const val = fits.imageData[si];
       $('pixelInfo').className = 'pixel-info';
-      $('pixelInfo').innerHTML = `X: ${ix} &nbsp; Y: ${fits.height - 1 - iy}<br>Value: ${val.toPrecision(6)}`;
-      $('statusCursor').textContent = `(${ix}, ${fits.height - 1 - iy}) = ${val.toPrecision(6)}`;
+      const xFits0 = ix;
+const yFits0 = fits.height - 1 - iy;
+const x1 = xFits0 + 1;
+const y1 = yFits0 + 1;
+
+let wcsHtml = '';
+let wcsStatus = '';
+if (currentWCS) {
+  const w = pixToWorld(currentWCS, x1, y1);
+  if (w && isFinite(w.raDeg) && isFinite(w.decDeg)) {
+    const raHMS = raDegToHMS(w.raDeg);
+    const decDMS = decDegToDMS(w.decDeg);
+    wcsHtml =
+      `<br>RA: ${raHMS} &nbsp; (${w.raDeg.toFixed(6)} deg)` +
+      `<br>Dec: ${decDMS} &nbsp; (${w.decDeg.toFixed(6)} deg)`;
+    wcsStatus = ` RA ${raHMS} (${w.raDeg.toFixed(4)}°)  Dec ${decDMS} (${w.decDeg.toFixed(4)}°)`;
+  } else {
+    wcsHtml = `<br>No WCS available`;
+    wcsStatus = ` No WCS available`;
+  }
+} else {
+  wcsHtml = `<br>No WCS available`;
+  wcsStatus = ` No WCS available`;
+}
+
+$('pixelInfo').innerHTML = `X: ${xFits0} &nbsp; Y: ${yFits0}<br>Value: ${val.toPrecision(6)}${wcsHtml}`;
+$('statusCursor').textContent = `${wcsStatus} | (${xFits0}, ${yFits0}) = ${val.toPrecision(6)}`;
     } else {
       $('pixelInfo').className = 'pixel-empty';
       $('pixelInfo').textContent = 'Hover over image';
